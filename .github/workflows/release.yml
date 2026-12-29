@@ -1,0 +1,39 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Test
+        shell: pwsh
+        run: ./scripts/test.ps1
+      - name: Build and package
+        shell: pwsh
+        run: |
+          ./scripts/build.ps1
+          Compress-Archive -LiteralPath 'dist/扉页故事工作台.exe' -DestinationPath 'dist/feiye-windows-amd64.zip'
+          (Get-FileHash 'dist/feiye-windows-amd64.zip' -Algorithm SHA256).Hash.ToLower() + '  feiye-windows-amd64.zip' | Set-Content 'dist/sha256.txt' -Encoding utf8NoBOM
+      - name: Publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          gh release view $env:RELEASE_TAG 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $env:RELEASE_TAG --verify-tag --generate-notes
+            if ($LASTEXITCODE -ne 0) { throw '创建 Release 失败' }
+          }
+          gh release upload $env:RELEASE_TAG dist/feiye-windows-amd64.zip dist/sha256.txt --clobber
+          if ($LASTEXITCODE -ne 0) { throw '上传发布文件失败' }

@@ -1,0 +1,12 @@
+/.tmp/
+/dist/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+/.playwright-mcp/
+/.env
+/.env.*
+!/.env.example
+*.exe
+*.log
+/FeiyeData/
