@@ -16,7 +16,7 @@
 
 ## 快速开始
 
-从 [Releases](https://github.com/Yikuanzz/story-creator/releases) 下载 Windows 压缩包，解压后运行「扉页故事工作台.exe」。需要 Microsoft Edge WebView2 Runtime。首次使用无需配置模型。
+从 [Releases](https://github.com/Yikuanzz/story-creator/releases/latest) 下载 Windows x64 可执行文件，或下载 `feiye-windows-amd64.zip` 后解压运行「扉页故事工作台.exe」。可用 `sha256.txt` 校验文件。需要 Microsoft Edge WebView2 Runtime。首次使用无需配置模型。
 
 ## 从源码构建
 
@@ -55,7 +55,9 @@ go run . -browser -dev -data .tmp/dev-workspace -listen 127.0.0.1:18741
 
 ## 模型与对稿
 
-在模型设置中添加 OpenAI 兼容的文本服务，填写基础地址和模型名。无密钥的本机服务可留空密钥，远程服务按服务要求填写。密钥保存在当前 Windows 用户的凭据管理器中，普通配置文件和作品库不保存密钥。可分别设置默认模型和各任务模型。连接测试只发送固定测试文字。
+在「模型设置」中添加 OpenAI 兼容的文本服务。选择 Ollama 或 LM Studio 预设会自动读取模型。自定义地址可点击「获取列表」，搜索后选择，或直接输入模型 ID。「测试连接」只发送固定测试文字。保存后可按整理、试写和对稿分别指定服务。详见[模型配置与发送范围](docs/ai.md)。
+
+无密钥的本机服务可留空密钥，远程服务按服务要求填写。密钥保存在当前 Windows 用户的凭据管理器中，普通配置文件和作品库不保存密钥。
 
 整理、试写与对稿均由作者主动触发。发送前核对目标和实际文本，远程连接会提示内容将离开本机。可以删减预览内容或取消。服务失败后可主动重试，工作台不会自动改发其他服务。
 

@@ -31,6 +31,20 @@ export function resolveProfile(settings, task, temporary) {
   const id = temporary || settings.overrides?.[task] || settings.default;
   return settings.profiles?.find(p => p.id === id) ?? null;
 }
+export function matchModels(models, query) {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return models;
+  const terms = needle.split(/\s+/);
+  const exact = [], prefix = [], others = [];
+  for (const model of models) {
+    const id = model.toLowerCase();
+    if (!terms.every(term => id.includes(term))) continue;
+    if (id === needle) exact.push(model);
+    else if (id.startsWith(terms[0])) prefix.push(model);
+    else others.push(model);
+  }
+  return [...exact, ...prefix, ...others];
+}
 export function blocksToMessages(blocks) {
   const content = blocks.filter(b=>b.enabled !== false && b.text.trim()).map(b=>'【'+b.label+'】\n'+b.text).join('\n\n');
   return content ? [{role:'user',content}] : [];

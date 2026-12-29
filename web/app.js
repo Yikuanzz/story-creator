@@ -1,6 +1,7 @@
 import { uid, clone, newBook, updateDraft, ensureChapters, setCuts, snapshot, exportText, compareText, wordDiff } from './model.js';
 import { BookStore, request, getBuffer, removeBuffer } from './store.js';
 import { icon, bird } from './icons.js';
+import { openDialog } from './dialog.js';
 
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]));
 const $ = selector => document.querySelector(selector);
@@ -30,6 +31,13 @@ const book = () => store.book;
 const title = () => book().title.trim() || '未命名作品';
 const currentChapter = () => book().chapters.find(c => c.id === chapterId);
 function notify(message, error = false) {
+  const modal = [...document.querySelectorAll('dialog[open]')].at(-1);
+  if (modal) {
+    const feedback = modal.querySelector('.dialog-feedback');
+    feedback.textContent = message;
+    feedback.classList.toggle('error', error);
+    return;
+  }
   const node = document.createElement('div');
   node.className = 'toast' + (error ? ' error' : ''); node.textContent = message;
   $('.toast-stack').append(node); setTimeout(() => node.remove(), 4200);
@@ -57,20 +65,28 @@ function renderChrome() {
     const active = page === id || (id === 'chapters' && page === 'edit') || (page === 'ai' && aiPage === id);
     return `<button data-editor-action="${id}" title="${label}" ${active ? 'class="active" aria-current="page"' : ''}>${icon(symbol)}<span>${label}</span></button>`;
   }).join('');
+  const models = $('.rail-bottom button');
+  const inSettings = page === 'ai' && aiPage === 'models';
+  models.classList.toggle('active', inSettings);
+  if (inSettings) models.setAttribute('aria-current', 'page');
+  else models.removeAttribute('aria-current');
   document.body.classList.toggle('focus', focus);
   renderStatus(store.error);
 }
 function showDialog(titleText, html, wide = false) {
-  const d = document.createElement('dialog'); if (wide) d.className = 'wide';
-  d.innerHTML = `<h2 class="dialog-title">${esc(titleText)}</h2>${html}`;
-  document.body.append(d);
-  d.addEventListener('close', () => d.remove(), { once: true });
-  d.showModal(); return d;
+  return openDialog(`<header class="dialog-head"><h2 class="dialog-title">${esc(titleText)}</h2><button type="button" class="dialog-close" data-dialog-dismiss aria-label="关闭弹窗">×</button></header>${html}`, wide ? 'wide' : '');
 }
 function dialogActions(d, actions) {
-  d.querySelectorAll('[data-dialog-action]').forEach(el => el.addEventListener('click', () => {
-    const fn = actions[el.dataset.dialogAction]; if (fn) void fn(el);
-  }));
+  d.querySelectorAll('[data-dialog-action]').forEach(el => {
+    const fn = actions[el.dataset.dialogAction];
+    if (!fn) return;
+    el.addEventListener('click', async () => {
+      el.disabled = true;
+      try { await fn(el); }
+      catch (error) { notify(error.message, true); }
+      finally { el.disabled = false; }
+    });
+  });
 }
 const da = (label, id, primary = false) => `<button class="btn ${primary ? 'primary' : ''}" data-dialog-action="${id}">${label}</button>`;
 const actions = html => `<div class="dialog-actions">${html}</div>`;
@@ -95,6 +111,7 @@ function setPage(next, id = '') {
   rememberCursor(); editor = null;
   page = next; chapterId = id; focus = false;
   $('.ai-host').hidden = next !== 'ai'; $('.pageview').hidden = next === 'ai';
+  $('.content').scrollTop = 0;
   renderChrome(); if (next !== 'ai') renderPage();
 }
 function editorPage(isChapter) {
@@ -203,7 +220,7 @@ function renderChapters() {
 function renameChapter(id) {
   const c = book().chapters.find(x => x.id === id); if (!c) return;
   const d = showDialog('命名章节', `<label class="form-field">章节名<input maxlength="100" value="${esc(c.title)}"></label>`+actions(da('取消','cancel')+da('保存','save',true)));
-  dialogActions(d, { cancel:()=>d.close(), save:()=>{ const v=d.querySelector('input').value.trim(); if (!v) return; c.title=v; const cut=book().cuts.find(x=>x.id===c.startCutId); if(cut) cut.title=v; store.changed(); d.close(); renderPage(); renderChrome(); } });
+  dialogActions(d, { cancel:()=>d.close(), save:()=>{ const v=d.querySelector('input').value.trim(); if (!v) { notify('请填写章节名。',true); d.querySelector('input').focus(); return; } c.title=v; const cut=book().cuts.find(x=>x.id===c.startCutId); if(cut) cut.title=v; store.changed(); d.close(); renderPage(); renderChrome(); } });
 }
 function moveCut(id, pending=false) {
   const b = book(), cut = (pending?b.pendingCuts:b.cuts).find(c=>c.id===id); if (!cut) return;
@@ -478,9 +495,16 @@ async function rescue() {
 document.addEventListener('click',async event=>{
   const el=event.target.closest('[data-editor-action]');if(!el)return;
   const a=el.dataset.editorAction, id=el.dataset.id;
-  if(a==='draft'||a==='chapters') {setPage(a);return;}
+  if(a==='draft'||a==='chapters') {
+    if(page!==a) setPage(a);
+    editor?.focus({preventScroll:true});
+    return;
+  }
   if(a==='focus') {focus=!focus;renderChrome();editor?.focus();return;}
-  if(['organize','try','experience','models'].includes(a)) {openAI(a);return;}
+  if(['organize','try','experience','models'].includes(a)) {
+    if(page!=='ai'||aiPage!==a) openAI(a);
+    return;
+  }
   if(a==='books') {await booksDialog();return;}
   if(a==='split') {splitAtCursor();return;}
   if(a==='editChapter') {openChapter(id);return;}
@@ -503,10 +527,25 @@ window.workbenchFlush=async()=>{rememberCursor();return store.flush();};
 window.addEventListener('pagehide',()=>{if(store.dirty)store.buffer();});
 window.addEventListener('beforeunload',event=>{if(store.dirty){store.buffer();event.preventDefault();event.returnValue='';}});
 document.addEventListener('keydown',event=>{
-  if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==='s') {event.preventDefault();void save();}
+  if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==='s') {
+    event.preventDefault();
+    if (event.isComposing) return;
+    const modal = event.target.closest('dialog');
+    if (modal) {
+      modal.querySelector('[data-dialog-action="save"], button[type="submit"]')?.click();
+      return;
+    }
+    if (page === 'ai' && aiPage === 'models') {
+      $('.ai-settings-form [type="submit"]')?.click();
+      return;
+    }
+    void save();
+  }
 });
 async function start() {
-  renderChrome();renderPage();
+  renderChrome();
+  $('.shell').inert = true;
+  $('.pageview').innerHTML = '<p role="status" class="loading-book">正在打开作品…</p>';
   try {config=await request('/api/config');}catch{/* Browser mode remains available. */}
   try {
     const session=await request('/api/session');
@@ -523,6 +562,8 @@ async function start() {
       if(buffer) {installBook(buffer.book,buffer.version);store.changed();notify('已恢复未命名草稿。');}
     }
   }catch(e){notify('本地服务暂不可用，输入将保留在当前窗口。',true);}
+  if (!editor) renderPage();
+  $('.shell').inert = false;
   try {
     const module=await import('./ai.js');
     ai=module.mountAI($('.ai-host'),{getBook:book,updateBook,getSelection,notify,openPanel:openAI,applyCuts,save});

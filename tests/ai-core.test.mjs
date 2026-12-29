@@ -2,6 +2,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {aiState,sourceRange,checkRange,MAX_SOURCE,resolveProfile,blocksToMessages,visibleText,parseOrganization,mergeAnnotations,selectExperiences,experienceText,saveExperiences} from '../web/ai-core.mjs';
 import {newBook,updateDraft} from '../web/model.js';
+import {matchModels} from '../web/ai-core.mjs';
+
+test('模型搜索可组合关键词，精确型号优先，保持原列表顺序',()=>{
+  const ids=['vendor/deepseek-flash','deepseek-pro','deepseek','deepseek-v4-flash-1214'];
+  assert.deepEqual(matchModels(ids,'  DEEPseek  Flash '),[ids[3],ids[0]]);
+  assert.deepEqual(matchModels(ids,'deepseek'),[ids[2],ids[1],ids[3],ids[0]]);
+  assert.deepEqual(matchModels(ids,'flash 1214'),[ids[3]]);
+  assert.deepEqual(matchModels(ids,'unknown'),[]);
+  assert.deepEqual(matchModels(ids,' '),ids);
+});
 
 test('empty books initialize independent AI state',()=>{
   const a={ai:{}},b={ai:{}};

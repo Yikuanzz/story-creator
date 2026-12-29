@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -69,12 +70,108 @@ func Register(mux *http.ServeMux, dataDir string) error {
 	if s.cfg.Overrides == nil {
 		s.cfg.Overrides = map[string]string{}
 	}
+	if s.cfg.Profiles == nil {
+		s.cfg.Profiles = []profile{}
+	}
 	mux.HandleFunc("/api/ai/settings", s.settingsHandler)
 	mux.HandleFunc("/api/ai/profiles", s.profileHandler)
 	mux.HandleFunc("/api/ai/profiles/", s.profileHandler)
 	mux.HandleFunc("/api/ai/test", s.testHandler)
+	mux.HandleFunc("/api/ai/discover", s.discoverHandler)
 	mux.HandleFunc("/api/ai/complete", s.completeHandler)
 	return nil
+}
+
+// discoverHandler queries the current form's endpoint without persisting credentials.
+func (s *service) discoverHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		fail(w, 405, "方法不支持")
+		return
+	}
+	var input struct {
+		ProfileID string `json:"profileId"`
+		BaseURL   string `json:"baseUrl"`
+		Kind      string `json:"kind"`
+		Key       string `json:"key"`
+		ClearKey  bool   `json:"clearKey"`
+		Model     string `json:"model"`
+		Operation string `json:"operation"`
+	}
+	if !decode(w, r, &input) {
+		return
+	}
+	address := strings.TrimRight(strings.TrimSpace(input.BaseURL), "/")
+	p := profile{Name: "连接检查", Model: input.Model, BaseURL: address, Kind: input.Kind}
+	if input.Operation == "models" {
+		p.Model = "discovery"
+	}
+	if !validProfile(p) || len(input.Key) > 2560 || strings.ContainsAny(input.Key, "\r\n") {
+		fail(w, 400, "请填写有效地址、服务类型和所需模型名")
+		return
+	}
+	key := input.Key
+	if key == "" && !input.ClearKey && input.ProfileID != "" {
+		s.mu.Lock()
+		saved, ok := s.find(input.ProfileID)
+		if ok && saved.HasKey && saved.BaseURL == address {
+			var err error
+			key, err = s.keys.get(saved.ID)
+			if err != nil {
+				s.mu.Unlock()
+				fail(w, 400, "系统凭据不可用，请重新填写密钥")
+				return
+			}
+		}
+		s.mu.Unlock()
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	if input.Operation == "test" {
+		s.checkConnection(ctx, w, p, key)
+		return
+	}
+	if input.Operation != "models" {
+		fail(w, 400, "操作无效")
+		return
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, modelBase(address)+"/models", nil)
+	if err != nil {
+		fail(w, 400, "地址无效")
+		return
+	}
+	if key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
+	start := time.Now()
+	res, err := s.client.Do(req)
+	if err != nil {
+		fail(w, 502, connectionError(err))
+		return
+	}
+	defer res.Body.Close()
+	if res.StatusCode != 200 {
+		fail(w, 502, serviceError(res.StatusCode))
+		return
+	}
+	var list struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if json.NewDecoder(io.LimitReader(res.Body, 4<<20)).Decode(&list) != nil || list.Data == nil {
+		fail(w, 502, "模型列表格式不兼容")
+		return
+	}
+	ids := []string{}
+	seen := map[string]bool{}
+	for _, model := range list.Data {
+		if model.ID != "" && len(model.ID) <= 256 && !seen[model.ID] {
+			ids = append(ids, model.ID)
+			seen[model.ID] = true
+		}
+	}
+	sort.Strings(ids)
+	reply(w, 200, map[string]any{"models": ids, "elapsedMs": time.Since(start).Milliseconds()})
 }
 func reply(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -189,7 +286,7 @@ func (s *service) settingsHandler(w http.ResponseWriter, r *http.Request) {
 				fail(w, 400, "用途无效")
 				return
 			}
-			if id != "" {
+			if id != "" && id != s.cfg.Overrides[k] {
 				if _, ok := s.find(id); !ok {
 					fail(w, 400, "指定服务不存在")
 					return
@@ -262,8 +359,9 @@ func (s *service) profileHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	var v struct {
 		profile
-		Key      string `json:"key"`
-		ClearKey bool   `json:"clearKey"`
+		Key        string `json:"key"`
+		ClearKey   bool   `json:"clearKey"`
+		SetDefault bool   `json:"setDefault"`
 	}
 	if !decode(w, r, &v) {
 		return
@@ -319,6 +417,9 @@ func (s *service) profileHandler(w http.ResponseWriter, r *http.Request) {
 	} else {
 		next.Profiles = append(next.Profiles, p)
 	}
+	if v.SetDefault {
+		next.Default = id
+	}
 	if msg := s.commitProfiles(next, id, key); msg != "" {
 		fail(w, 500, msg)
 		return
@@ -342,11 +443,15 @@ func (s *service) target(id string) (profile, string, string) {
 	}
 	return p, key, ""
 }
-func endpoint(base string) string {
+func modelBase(address string) string {
+	base := strings.TrimRight(strings.TrimSpace(address), "/")
 	if strings.HasSuffix(base, "/chat/completions") {
-		return base
+		return strings.TrimSuffix(base, "/chat/completions")
 	}
-	return base + "/chat/completions"
+	return strings.TrimSuffix(base, "/models")
+}
+func endpoint(base string) string {
+	return modelBase(base) + "/chat/completions"
 }
 func (s *service) request(ctx context.Context, p profile, key string, m []message, stream bool) (*http.Response, string) {
 	b, _ := json.Marshal(map[string]any{"model": p.Model, "messages": m, "stream": stream})
@@ -360,32 +465,91 @@ func (s *service) request(ctx context.Context, p profile, key string, m []messag
 	}
 	res, e := s.client.Do(req)
 	if e != nil {
-		return nil, "连接失败、超时或已停止"
+		return nil, connectionError(e)
 	}
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		res.Body.Close()
-		switch res.StatusCode {
-		case 401, 403:
-			return nil, "凭据错误或无访问权限"
-		case 404:
-			return nil, "模型或接口不可用"
-		case 408, 504:
-			return nil, "服务请求超时"
-		case 429:
-			return nil, "服务请求过于频繁"
-		default:
-			return nil, "服务拒绝请求"
-		}
+		return nil, serviceError(res.StatusCode)
 	}
 	return res, ""
 }
 
+// Never forward provider bodies or transport errors, which may contain credentials or user text.
+func connectionError(err error) string {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "等待服务超时，请稍后重试或缩短发送内容"
+	}
+	if errors.Is(err, context.Canceled) {
+		return "请求已停止"
+	}
+	return "无法连接模型服务，请检查网络和服务地址"
+}
+
+func serviceError(status int) string {
+	var detail string
+	switch status {
+	case 400, 422:
+		detail = "请检查模型 ID、发送长度与接口兼容性"
+	case 401, 403:
+		detail = "请检查密钥及模型访问权限"
+	case 402:
+		detail = "请检查服务余额或可用额度"
+	case 404:
+		detail = "模型或接口不可用，请核对地址和模型 ID"
+	case 408, 504:
+		detail = "模型服务超时，请稍后重试"
+	case 413:
+		detail = "发送内容过长，请缩小选区或减少前文"
+	case 429:
+		detail = "已触发限流或额度限制，请稍后重试或检查额度"
+	case 500, 502, 503:
+		detail = "模型服务暂时不可用，请稍后重试"
+	default:
+		detail = "服务拒绝请求，请核对配置"
+	}
+	return fmt.Sprintf("%s（HTTP %d）", detail, status)
+}
+
 type responseChunk struct {
+	Error   json.RawMessage `json:"error"`
 	Choices []struct {
 		Message message `json:"message"`
 		Delta   message `json:"delta"`
 		Finish  *string `json:"finish_reason"`
 	} `json:"choices"`
+}
+
+func (c responseChunk) problem() string {
+	if len(c.Error) > 0 && string(c.Error) != "null" {
+		return "模型服务返回错误，请核对模型和额度后重试"
+	}
+	if len(c.Choices) > 0 && c.Choices[0].Finish != nil {
+		switch *c.Choices[0].Finish {
+		case "length":
+			return "输出达到服务长度上限，请缩小范围后重试"
+		case "content_filter":
+			return "服务中止了输出，请检查发送内容"
+		}
+	}
+	return ""
+}
+
+func readCompletion(body io.Reader) (string, string) {
+	var c responseChunk
+	if err := json.NewDecoder(io.LimitReader(body, 16<<20)).Decode(&c); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return "", connectionError(err)
+		}
+		return "", "服务返回无效响应，请核对接口地址和协议"
+	}
+	problem := c.problem()
+	if len(c.Choices) == 0 || strings.TrimSpace(c.Choices[0].Message.Content) == "" {
+		if problem == "" {
+			problem = "服务没有返回正文，请核对模型是否支持文本对话"
+		}
+		return "", problem
+	}
+	return c.Choices[0].Message.Content, problem
 }
 
 func (s *service) testHandler(w http.ResponseWriter, r *http.Request) {
@@ -404,18 +568,24 @@ func (s *service) testHandler(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, msg)
 		return
 	}
-	res, msg := s.request(r.Context(), p, key, []message{{Role: "user", Content: "这是连接测试，请只回复：连接正常。"}}, false)
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	s.checkConnection(ctx, w, p, key)
+}
+
+func (s *service) checkConnection(ctx context.Context, w http.ResponseWriter, p profile, key string) {
+	start := time.Now()
+	res, msg := s.request(ctx, p, key, []message{{Role: "user", Content: "这是连接测试，请只回复：连接正常。"}}, false)
 	if msg != "" {
 		fail(w, 502, msg)
 		return
 	}
 	defer res.Body.Close()
-	var c responseChunk
-	if json.NewDecoder(io.LimitReader(res.Body, 4<<20)).Decode(&c) != nil || len(c.Choices) == 0 || strings.TrimSpace(c.Choices[0].Message.Content) == "" {
-		fail(w, 502, "服务返回空白或无效响应")
+	if _, msg := readCompletion(res.Body); msg != "" {
+		fail(w, 502, msg)
 		return
 	}
-	reply(w, 200, map[string]string{"status": "连接成功", "model": p.Model})
+	reply(w, 200, map[string]any{"status": "连接成功", "model": p.Model, "elapsedMs": time.Since(start).Milliseconds()})
 }
 func event(w http.ResponseWriter, kind, content string) {
 	b, _ := json.Marshal(map[string]string{"type": kind, "text": content})
@@ -467,13 +637,19 @@ func (s *service) completeHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer res.Body.Close()
-	if !v.Stream {
-		var c responseChunk
-		if json.NewDecoder(io.LimitReader(res.Body, 16<<20)).Decode(&c) != nil || len(c.Choices) == 0 || strings.TrimSpace(c.Choices[0].Message.Content) == "" {
-			fail(w, 502, "服务返回空白或无效响应")
+	// Some compatible services ignore stream=true and send a complete JSON reply.
+	// Consume that response directly; retrying could bill the same request twice.
+	if !v.Stream || strings.HasPrefix(strings.ToLower(res.Header.Get("Content-Type")), "application/json") {
+		text, problem := readCompletion(res.Body)
+		if text == "" {
+			fail(w, 502, problem)
 			return
 		}
-		reply(w, 200, map[string]string{"text": c.Choices[0].Message.Content})
+		result := map[string]string{"text": text}
+		if problem != "" {
+			result["error"] = problem
+		}
+		reply(w, 200, result)
 		return
 	}
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
@@ -503,17 +679,21 @@ func (s *service) completeHandler(w http.ResponseWriter, r *http.Request) {
 		if len(c.Choices) > 0 {
 			ch := c.Choices[0]
 			if ch.Delta.Content != "" {
-				seen = true
+				seen = seen || strings.TrimSpace(ch.Delta.Content) != ""
 				event(w, "delta", ch.Delta.Content)
 			}
-			if ch.Finish != nil && *ch.Finish == "length" {
-				event(w, "error", "输出达到服务长度上限")
-				return
-			}
+		}
+		if problem := c.problem(); problem != "" {
+			event(w, "error", problem)
+			return
 		}
 	}
+	if errors.Is(scan.Err(), context.DeadlineExceeded) {
+		event(w, "error", connectionError(scan.Err()))
+		return
+	}
 	if scan.Err() != nil || !done {
-		event(w, "error", "连接中断，已保留部分输出")
+		event(w, "error", "连接中断，未收到完整输出")
 		return
 	}
 	if !seen {

@@ -17,6 +17,45 @@ import (
 
 type memoryVault map[string]string
 
+func TestProfileEndpointPaths(t *testing.T) {
+	const base = "https://example.invalid/compatible-mode/v1"
+	for _, path := range []string{"", "/", "/models", "/chat/completions/"} {
+		if modelBase(base+path) != base || endpoint(base+path) != base+"/chat/completions" {
+			t.Errorf("inconsistent model and chat URLs for %q", path)
+		}
+	}
+}
+
+func TestDiscoverModelsAndCredentialScope(t *testing.T) {
+	var received []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		received = append(received, r.Header.Get("Authorization"))
+		if r.URL.Path != "/v1/models" && r.URL.Path != "/v1/other/models" {
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+		fmt.Fprint(w, `{"data":[{"id":"z"},{"id":"a"},{"id":"a"}]}`)
+	}))
+	defer server.Close()
+	s := &service{
+		cfg:    settings{Profiles: []profile{{ID: "saved", BaseURL: server.URL + "/v1", HasKey: true}}},
+		keys:   memoryVault{"saved": "fixture-key"},
+		client: server.Client(),
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/discover", s.discoverHandler)
+	for _, path := range []string{"/v1", "/v1/other"} {
+		code, body := call(t, mux, "POST", "/discover", map[string]any{
+			"profileId": "saved", "baseUrl": server.URL + path, "kind": "local", "operation": "models",
+		})
+		if code != 200 || !strings.Contains(body, `"models":["a","z"]`) {
+			t.Fatalf("discovery: %d %s", code, body)
+		}
+	}
+	if len(received) != 2 || received[0] != "Bearer fixture-key" || received[1] != "" {
+		t.Fatalf("credential scope incorrect")
+	}
+}
+
 func (v memoryVault) get(id string) (string, error) {
 	s, ok := v[id]
 	if !ok {
@@ -62,6 +101,25 @@ func (m *mockText) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "model":
 		w.WriteHeader(404)
 		fmt.Fprint(w, "SECRET-ECHO private-story")
+		return
+	case "rate":
+		w.WriteHeader(429)
+		fmt.Fprint(w, "SECRET-ECHO private-story")
+		return
+	case "limited":
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		fmt.Fprint(w, `{"choices":[{"finish_reason":"length","message":{"content":"半句"}}]}`)
+		return
+	case "json":
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"choices":[{"finish_reason":"stop","message":{"content":"一次完整回复"}}]}`)
+		return
+	case "filtered":
+		fmt.Fprint(w, `{"choices":[{"finish_reason":"content_filter","message":{}}]}`)
+		return
+	case "stream-error":
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"error\":{\"message\":\"SECRET-ECHO private-story\"}}\n\ndata: [DONE]\n\n")
 		return
 	case "timeout":
 		select {
@@ -181,12 +239,32 @@ func TestIsolatedCompatibleServices(t *testing.T) {
 	if len(local.all()) != 2 {
 		t.Fatal("unexpected fallback or duplicate request")
 	}
-	for _, mode := range []string{"auth", "model", "timeout", "empty", "broken", "redirect"} {
+	for _, mode := range []string{"auth", "model", "timeout", "empty", "broken", "redirect", "rate", "filtered", "limited"} {
 		remote.set(mode)
 		code, out := call(t, mux, "POST", "/api/ai/test", map[string]string{"profileId": b.ID})
 		if code != 502 || strings.Contains(out, "SECRET-ECHO") || strings.Contains(out, "isolated-test-key") || strings.Contains(out, "private-story") {
 			t.Fatalf("%s: %d %s", mode, code, out)
 		}
+		hints := map[string]string{"auth": "401", "model": "404", "rate": "429", "timeout": "超时", "limited": "长度上限", "filtered": "中止"}
+		if hint := hints[mode]; hint != "" && !strings.Contains(out, hint) {
+			t.Fatalf("missing diagnostic for %s: %s", mode, out)
+		}
+	}
+	remote.set("json")
+	calls := len(remote.all())
+	full := mustCall(t, mux, "POST", "/api/ai/complete", payload(b, true))
+	if !strings.Contains(full, "一次完整回复") || len(remote.all()) != calls+1 {
+		t.Fatal("stream request must consume a complete JSON reply without retry")
+	}
+	remote.set("limited")
+	partial := mustCall(t, mux, "POST", "/api/ai/complete", payload(b, false))
+	if !strings.Contains(partial, "半句") || !strings.Contains(partial, "长度上限") {
+		t.Fatal("truncation must preserve partial output and a warning")
+	}
+	remote.set("stream-error")
+	stream = mustCall(t, mux, "POST", "/api/ai/complete", payload(b, true))
+	if !strings.Contains(stream, `"type":"error"`) || strings.Contains(stream, "SECRET-ECHO") || strings.Contains(stream, `"type":"done"`) {
+		t.Fatal("stream failure must be reported without leaking provider details")
 	}
 	remote.set("disconnect")
 	stream = mustCall(t, mux, "POST", "/api/ai/complete", payload(b, true))
@@ -207,6 +285,9 @@ func TestIsolatedCompatibleServices(t *testing.T) {
 		t.Fatal("unexpected fallback")
 	}
 	mustCall(t, mux, "DELETE", "/api/ai/profiles/"+b.ID, nil)
+	mustCall(t, mux, "PUT", "/api/ai/settings", map[string]any{
+		"default": a.ID, "overrides": map[string]string{"dialogue": b.ID, "draft": a.ID},
+	})
 	if _, ok := keys[b.ID]; ok {
 		t.Fatal("credential not deleted")
 	}

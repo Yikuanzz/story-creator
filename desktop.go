@@ -53,6 +53,7 @@ func runDesktop(origin, data string, smoke bool) error {
 			Title: "扉页 · 故事工作台", URL: origin + "/",
 			Width: 1440, Height: 900, MinWidth: 800, MinHeight: 560, Hidden: smoke,
 		})
+		_ = win.SetIcon(appIcon)
 		desktopWindow.Store(win)
 		// The WebView environment now exists. Restore process environment before
 		// the user opens file dialogs or accesses Windows credentials.

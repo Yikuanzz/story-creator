@@ -22,8 +22,11 @@ jobs:
         shell: pwsh
         run: |
           ./scripts/build.ps1
+          Copy-Item -LiteralPath 'dist/扉页故事工作台.exe' -Destination 'dist/feiye-windows-amd64.exe'
           Compress-Archive -LiteralPath 'dist/扉页故事工作台.exe' -DestinationPath 'dist/feiye-windows-amd64.zip'
-          (Get-FileHash 'dist/feiye-windows-amd64.zip' -Algorithm SHA256).Hash.ToLower() + '  feiye-windows-amd64.zip' | Set-Content 'dist/sha256.txt' -Encoding utf8NoBOM
+          @('feiye-windows-amd64.exe', 'feiye-windows-amd64.zip') | ForEach-Object {
+            (Get-FileHash ("dist/" + $_) -Algorithm SHA256).Hash.ToLower() + '  ' + $_
+          } | Set-Content 'dist/sha256.txt' -Encoding utf8NoBOM
       - name: Publish
         shell: pwsh
         env:
@@ -35,5 +38,5 @@ jobs:
             gh release create $env:RELEASE_TAG --verify-tag --generate-notes
             if ($LASTEXITCODE -ne 0) { throw '创建 Release 失败' }
           }
-          gh release upload $env:RELEASE_TAG dist/feiye-windows-amd64.zip dist/sha256.txt --clobber
+          gh release upload $env:RELEASE_TAG dist/feiye-windows-amd64.exe dist/feiye-windows-amd64.zip dist/sha256.txt --clobber
           if ($LASTEXITCODE -ne 0) { throw '上传发布文件失败' }

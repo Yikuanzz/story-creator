@@ -62,6 +62,9 @@ async function select(s,start,end=start) {
   await evaluate('{const e='+q(s)+';e.focus();e.setSelectionRange('+start+','+end+');e.dispatchEvent(new Event("keyup"));}');
 }
 async function saved() {await wait(q('.save-state')+'?.textContent.includes("已保存")');}
+async function keyPress(key, windowsVirtualKeyCode, modifiers=0) {
+  for (const type of ['keyDown','keyUp']) await cdp('Input.dispatchKeyEvent',{type,key,windowsVirtualKeyCode,modifiers});
+}
 async function create(name) {
   await click('.book-switch');await click('dialog [data-dialog-action="new"]');
   await fill('dialog input',name);await click('dialog [data-dialog-action="save"]');
@@ -78,7 +81,224 @@ async function main() {
   await cdp('Emulation.setDeviceMetricsOverride',{width:1366,height:768,deviceScaleFactor:1,mobile:false});
   await cdp('Browser.setDownloadBehavior',{behavior:'allow',downloadPath:results},true);
   await cdp('Page.navigate',{url});await wait('!!'+q('.editor'));await delay(800);
+  await evaluate(`{
+    const original = window.fetch.bind(window);
+    window.fetch = (url, options) => {
+      if (url !== '/api/ai/discover') return original(url, options);
+      const request = JSON.parse(options.body);
+      if (request.baseUrl.endsWith('/slow')) return new Promise(resolve=>{
+        window.finishRequest = () => resolve(Response.json({models:['stale']}));
+      });
+      if (request.baseUrl.endsWith('/bad')) return Promise.resolve(Response.json({error:'列表读取失败'},{status:502}));
+      return Promise.resolve(Response.json(request.operation === 'models'
+        ? {models:['alpha','beta',...Array.from({length:195},(_,i)=>'example-model-'+i)], elapsedMs:12} : {elapsedMs:18}));
+    };
+  }`);
+  await click('[data-editor-action="models"]');
+  await click('.model-section-head [data-ai="profile-new"]');
+  await evaluate(`{
+    const preset = ${q('dialog select[name="preset"]')};
+    preset.value = 'ollama';
+    preset.dispatchEvent(new Event('change'));
+  }`);
+  assert.equal(await evaluate(q('dialog input[name="baseUrl"]')+'.value'),'http://127.0.0.1:11434/v1');
+  await wait(q('dialog [data-count]')+'?.textContent==="197"');
+  await cdp('Emulation.setDeviceMetricsOverride',{width:800,height:560,deviceScaleFactor:1,mobile:false});
+  await evaluate(`{
+    const list = ${q('dialog .model-results')};
+    list.scrollTop = list.scrollHeight;
+  }`);
+  assert.equal(await evaluate(q('dialog .model-results')+'.scrollTop>0'),true);
+  assert.equal(await evaluate(q('dialog .dialog-head')+'.getBoundingClientRect().top>=0'),true);
+  assert.equal(await evaluate(q('dialog .dialog-actions')+'.getBoundingClientRect().bottom<=innerHeight'),true);
+  await fill('dialog input[type="search"]','absent');
+  assert.match(await evaluate(q('dialog [data-list-status]')+'.textContent'),/没有匹配/);
+  await keyPress('Escape',27);
+  assert.equal(await evaluate(q('dialog input[type="search"]')+'.value'),'');
+  await fill('dialog input[type="search"]','BeTa');
+  assert.equal(await evaluate(q('dialog [data-model-list]')+'.children.length'),1);
+  await keyPress('Enter',13);
+  assert.equal(await evaluate(q('dialog input[name="model"]')+'.value'),'beta');
+  await click('dialog [data-discover="test"]');
+  await wait(q('dialog [data-discovery-status]')+'?.textContent.includes("18 ms")');
+  await fill('dialog input[name="baseUrl"]','http://127.0.0.1/slow');
+  assert.equal(await evaluate(q('dialog [data-model-list]')+'.children.length'),0);
+  assert.doesNotMatch(await evaluate(q('dialog [data-discovery-status]')+'.textContent'),/连接成功/);
+  await click('dialog [data-discover="models"]');
+  await fill('dialog input[name="baseUrl"]','http://127.0.0.1/bad');
+  await evaluate('window.finishRequest()');
+  await click('dialog [data-discover="models"]');
+  await wait(q('dialog [data-list-status]')+'?.textContent.includes("列表读取失败")');
+  assert.equal(await evaluate(q('dialog [data-model-list]')+'.children.length'),0);
+  await fill('dialog input[name="baseUrl"]','https://example.invalid');
+  await click('dialog button[type="submit"]');
+  assert.match(await evaluate(q('dialog .dialog-feedback')+'.textContent'),/回环地址/);
+  await fill('dialog input[name="baseUrl"]','http://127.0.0.1:11434/v1');
+  await click('dialog [data-discover="test"]');
+  await wait(q('dialog [data-discovery-status]')+'?.textContent.includes("18 ms")');
+  await keyPress('s',83,2);
+  await wait(q('.model-card-active h4')+'?.textContent === "Ollama"');
+  assert.match(await evaluate(q('.model-card [role="status"]')+'.textContent'),/18 ms/);
+  await cdp('Emulation.setDeviceMetricsOverride',{width:1366,height:768,deviceScaleFactor:1,mobile:false});
+  await evaluate(`{
+    const original = window.fetch.bind(window);
+    window.fetch = (url, options) => url === '/api/ai/test'
+      ? Promise.resolve(Response.json({status:'连接成功', elapsedMs:42}))
+      : original(url, options);
+  }`);
+  await click('.model-card [data-ai^="profile-test:"]');
+  await wait(q('.model-card [role="status"]')+'?.textContent.includes("42 ms")');
+  await evaluate(`{
+    const select = ${q('.model-routing select[name="draft"]')};
+    select.selectedIndex = 1;
+    select.dispatchEvent(new Event('change', {bubbles:true}));
+  }`);
+  assert.equal(await evaluate(q('.model-routing button[type="submit"]')+'.disabled'),false);
+  await click('[data-reset-routing]');
+  assert.equal(await evaluate(q('.model-routing select[name="draft"]')+'.selectedIndex'),0);
+  await evaluate(`{
+    const select = ${q('.model-routing select[name="draft"]')};
+    select.selectedIndex = 1;
+    select.dispatchEvent(new Event('change', {bubbles:true}));
+  }`);
+  await click('.model-routing button[type="submit"]');
+  await wait('fetch("/api/ai/settings").then(r=>r.json()).then(s=>s.overrides?.draft === s.default)');
+  assert.equal(await evaluate(q('.model-routing select[name="draft"]')+'.selectedIndex'),1);
+  await create('交互回归 '+Date.now());
+  await evaluate(`{
+    const original=window.fetch.bind(window);
+    window.fetch=(url,options)=>{
+      if(url!=='/api/ai/complete') return original(url,options);
+      if (JSON.parse(options.body).stream) {
+        return Promise.resolve(new Response(new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('data: {"type":"delta","text":"未完的句子"}\\n\\n'));
+            options.signal.addEventListener('abort', () => controller.error(new DOMException('Stopped','AbortError')), {once:true});
+          }
+        }),{headers:{'Content-Type':'text/event-stream'}}));
+      }
+      return new Promise(resolve=>{window.finishJob=text=>{
+        window.finishJob=null;
+        resolve(Response.json({text}));
+      }});
+    };
+  }`);
+  await click('.nav [data-editor-action=try]');
+  await click('.ai-host [data-editor-action=draft]');
+  await fill('.editor','雾停的时候，港口只剩一盏灯。林汐起身。');
+  await select('.editor',0,14);
+  await click('.nav [data-editor-action=organize]');
+  assert.match(await evaluate(q('[data-ai=organize-start]')+'.textContent'),/选区/);
+  await click('[data-ai=organize-start]');
+  await click('dialog [name=stream]');
+  await click('dialog [data-ai=send]');
+  await wait('!!window.finishJob');
+  assert.match(await evaluate(q('[data-progress]')+'.textContent'),/等待完整回复/);
+  await click('.nav [data-editor-action=try]');
+  await fill('.ai-try-form [name=instruction]','保留原来的节奏');
+  await evaluate(`window.finishJob(JSON.stringify({annotations:[
+    {type:'情节',text:'谁留下了这盏灯？',quote:'港口只剩一盏灯'},
+    {type:'写法',text:'一处光源',quote:'一盏灯'}
+  ],cuts:[{title:'远方',quote:'雾停的时候，',reason:'转场'}]}))`);
+  await saved();
+  assert.equal(await evaluate(q('.ai-try-form [name=instruction]')+'.value'),'保留原来的节奏');
+  await click('.nav [data-editor-action=organize]');
+  await click('[data-anchor*=" "] .note-anchor');
+  const first=await evaluate(q('.note-selected')+'.dataset.note');
+  await click('[data-anchor*=" "] .note-anchor');
+  assert.notEqual(await evaluate(q('.note-selected')+'.dataset.note'),first);
+  await click('.note-selected [data-ai^="note-focus:"]');
+  assert.equal(await evaluate(q('mark.ai-flash')+'.textContent'),'一盏灯');
+  await click('.note-selected [data-ai^="note-remove:"]');
+  await click('dialog [data-ai=cancel]');
+  assert.equal(await evaluate('document.querySelectorAll(".ai-note").length'),2);
+  await click('[data-cut]');
+  await click('[data-ai=cuts-apply]');
+  await click('dialog [data-ai=confirm]');
+  await wait('!'+q('dialog'));
+  await click('.nav [data-editor-action=try]');
+  assert.equal(await evaluate(q('.ai-try-form [name=instruction]')+'.value'),'保留原来的节奏');
+  await click('.ai-try-form [type=submit]');
+  await click('dialog [data-ai=add-service]');
+  assert.equal(await evaluate('document.querySelectorAll("dialog[open]").length'),2);
+  await keyPress('Escape',27);
+  await wait('document.querySelectorAll("dialog[open]").length===1');
+  assert.equal(await evaluate(q('dialog [data-text="2"]')+'.value'),'保留原来的节奏');
+  await click('dialog [data-toggle="2"]');
+  assert.doesNotMatch(await evaluate(q('dialog .ai-payload')+'.textContent'),/保留原来的节奏/);
+  await click('dialog [name=stream]');
+  await click('dialog [data-ai=send]');
+  await wait('!!window.finishJob');
+  await fill('.ai-try-form [name=instruction]','第二次要求');
+  await evaluate("window.finishJob('一盏灯在雾中摇晃。')");
+  await wait('!!'+q('.try-results .ai-output'));
+  assert.equal(await evaluate(q('.ai-try-form [name=instruction]')+'.value'),'第二次要求');
+  assert.equal(await evaluate('document.activeElement === '+q('.ai-try-form [name=instruction]')),true);
+  await click('.ai-try-form [type=submit]');
+  await click('dialog [data-ai=send]');
+  await wait(q('[data-job]')+'?.textContent === "未完的句子"');
+  assert.match(await evaluate(q('[data-progress]')+'.textContent'),/已收到 5 字符/);
+  await click('[data-ai^="stop:"]');
+  await wait(q('.try-results .ai-warning')+'?.textContent.includes("已停止")');
+  assert.equal(await evaluate(q('.try-results .ai-output')+'.textContent'),'未完的句子');
+  assert.match(await evaluate(q('.try-results small')+'.textContent'),/首段 .*用时/);
+  await click('[data-ai^="draft-retry:"]');
+  await wait('!!'+q('dialog'));
+  assert.match(await evaluate(q('dialog .ai-payload')+'.textContent'),/第二次要求/);
+  await click('dialog [name=stream]');
+  await click('dialog [data-ai=send]');
+  await wait('!!window.finishJob');
+  await evaluate("window.finishJob('重试后的完整句子。')");
+  await wait('document.querySelectorAll(".try-results .ai-output").length===3');
+  assert.equal(await evaluate(q('.try-results .ai-output')+'.textContent'),'重试后的完整句子。');
+  console.log('通过：中止流式输出、保留部分文字、重新核对后独立重试。');
+  await click('.nav [data-editor-action=experience]');
+  await click('[data-ai=experience-new]');
+  await click('dialog [type=submit]');
+  await fill('dialog textarea[name=text]','练习以物写人');
+  await click('dialog [type=submit]');
+  assert.match(await evaluate(q('dialog .dialog-feedback')+'.textContent'),/勾选/);
+  assert.equal(await evaluate(q('dialog textarea[name=text]')+'.value'),'练习以物写人');
+  await click('dialog [name=selected]');
+  await click('dialog [type=submit]');
+  await wait('!!'+q('.ai-experience-text'));
+  await saved();
+  await click('.nav [data-editor-action=chapters]');
+  await click('[data-editor-action=editChapter]');
+  await fill('.editor','雾散了，远处的汽笛也停了。');
+  await click('[data-editor-action=compare]');
+  await click('dialog [data-change]');
+  await fill('.ai-talk-form [name=author]','为什么这一版显得安静？');
+  await click('[data-ai=discussion-list]');
+  await click('[data-ai^="discussion-open:"]');
+  assert.equal(await evaluate(q('.ai-talk-form [name=author]')+'.value'),'为什么这一版显得安静？');
+  await click('.ai-talk-form [type=submit]');
+  await click('dialog [name=stream]');
+  await click('dialog [data-ai=send]');
+  await wait('!!window.finishJob');
+  assert.equal(await evaluate(q('.ai-talk-form')+'.hidden'),true);
+  await evaluate(`window.finishJob(JSON.stringify({change:'加了声音的变化。'}))`);
+  await wait('!!'+q('.ai-message dd'));
+  assert.equal(await evaluate(q('.ai-talk-form [name=author]')+'.value'),'');
+  await saved();
+  console.log('通过：嵌套配置弹窗、发送排除、对稿草稿保留与防重复发送。');
+  console.log('通过：选区整理、重叠边注、采用切点、后台任务保留输入、试写与离线手记。');
+  await click('[data-editor-action=models]');
+  await wait('!!'+q('.model-card'));
+  await click('.model-card [data-ai^="profile-delete:"]');
+  await click('dialog [data-ai="confirm"]');
+  await wait('!'+q('.model-card'));
+  assert.match(await evaluate(q('.model-routing select[name="draft"]')+'.selectedOptions[0].textContent'),/已移除/);
+  console.log('通过：模型预设、默认服务、卡片测试状态、用途分配和删除后的失效提示。');
+  await click('.nav [data-editor-action="draft"]');
   const stamp=Date.now();await create('编辑器测试甲 '+stamp);
+  await evaluate(q('.book-switch')+'.focus()');
+  await click('.book-switch');
+  assert.equal(await evaluate('document.querySelector("dialog:modal")?.getAttribute("aria-labelledby") === document.querySelector("dialog:modal h2")?.id'),true);
+  await cdp('Input.dispatchKeyEvent',{type:'keyDown',key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
+  await cdp('Input.dispatchKeyEvent',{type:'keyUp',key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
+  await wait('!'+q('dialog'));
+  assert.equal(await evaluate('document.activeElement === '+q('.book-switch')),true);
   await screenshot('empty.png');
   assert.equal(await evaluate(q('.empty-illustration')+'.hidden'),false);
   const draft='雨落在窗台。\n\n她打开门。\n\n灯亮了。';
@@ -113,6 +333,7 @@ async function main() {
   await click('[data-editor-action="versions"]');await click('dialog [data-op="select"]');
   await click('dialog [data-dialog-action="close"]');await saved();
   await click('.nav [data-editor-action="chapters"]');await click('[data-editor-action="export"]');
+  assert.equal(await evaluate('document.querySelector("dialog:modal select")?.options.length'),2);
   assert.match(await evaluate(q('dialog .preview')+'.textContent'),/雨落在旧窗台。/);
   await click('dialog [data-dialog-action="save"]');await delay(800);
   const exports=fs.readdirSync(results).filter(x=>x.endsWith('.txt')&&x.includes(String(stamp)));
@@ -151,7 +372,9 @@ async function main() {
   assert.equal(await evaluate(q('.editor')+'.value'),'失败时保留的最后一句。');
   await click('[data-editor-action="rescue"]');await delay(800);
   await evaluate('window.__restoreFetch()');await click('[data-editor-action="retry"]');await saved();
-  await cdp('Page.reload');await wait(q('.editor')+'?.value === "失败时保留的最后一句。"');
+  await evaluate('window.beforeTestReload = true');
+  await cdp('Page.reload');
+  await wait('!window.beforeTestReload && document.readyState==="complete" && '+q('.editor')+'?.value === "失败时保留的最后一句。"');
   try {await cdp('Page.bringToFront');await screenshot('restored.png');}
   catch(e){console.warn('重开截图未保存，正文断言已通过。',e.message);}
   console.log('通过：空稿、中文组合与撤销重做、分章移动撤销、版本比较与导出、切书光标、失败另存重试和重开。');

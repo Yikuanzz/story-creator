@@ -20,8 +20,11 @@ import (
 	"story-creator/internal/store"
 )
 
-//go:embed web/index.html web/app.js web/store.js web/model.js web/icons.js web/ai.js web/style.css web/ai.css web/empty-crane.png web/bird.svg web/ai-core.mjs
+//go:embed web/index.html web/app.js web/store.js web/model.js web/icons.js web/ai.js web/dialog.js web/profile.js web/style.css web/ai.css web/empty-crane.png web/bird.svg web/ai-core.mjs web/app-icon.png
 var bundledWeb embed.FS
+
+//go:embed web/app-icon.png
+var appIcon []byte
 
 func defaultDataDir() string {
 	if p := os.Getenv("LOCALAPPDATA"); p != "" {
